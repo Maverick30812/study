@@ -82,6 +82,26 @@ function rateTopic(t, rating, dateK) {
   touch(t);
 }
 
+// Zeit pro Thema: eigene Angabe, sonst Standard des Fachs
+const round5 = (m) => Math.max(5, Math.round(m / 5) * 5);
+function lectureMinutes(t, s) { return (t && t.minutes) || (s && s.lectureMin) || 90; }
+// Wiederholung: eigene Angabe, sonst Anteil der Nacharbeitszeit je nach Schwierigkeit
+function reviewMinutes(t) {
+  if (t.reviewMin) return t.reviewMin;
+  const base = lectureMinutes(t, subjectById(t.subjectId));
+  const f = { hard: 0.5, medium: 0.33, easy: 0.25 }[t.rating] ?? 0.33;
+  const min = { hard: 45, medium: 30, easy: 20 }[t.rating] ?? 30;
+  return Math.min(120, Math.max(min, round5(base * f)));
+}
+// Geänderte Zeiten auf offene Blöcke dieses Themas übertragen
+function syncTopicBlocks(t) {
+  state.blocks.forEach((b) => {
+    if (!alive(b) || b.done || b.topicId !== t.id) return;
+    const m = b.kind === 'lecture' ? lectureMinutes(t, subjectById(t.subjectId)) : b.kind === 'review' ? reviewMinutes(t) : b.minutes;
+    if (m !== b.minutes) { b.minutes = m; if (b.kind === 'lecture') b.title = t.title; touch(b); }
+  });
+}
+
 /* ---------- Wochenplan ---------- */
 function newBlock(o) {
   return Object.assign({ id: uid(), done: false, spent: 0, createdAt: now(), updatedAt: now(), order: now() }, o);
@@ -146,7 +166,7 @@ function generateWeek(mon, from) {
       const t = topics.find((x) => !x.covered && !busyTopics.has(x.id));
       if (t) busyTopics.add(t.id);
       if (!firstTopic) firstTopic = t;
-      demand.push({ prio: 2, minutes: s.lectureMin || 90, earliest: lecDay,
+      demand.push({ prio: 2, minutes: lectureMinutes(t, s), earliest: lecDay,
         block: { kind: 'lecture', subjectId: s.id, topicId: t ? t.id : null, title: t ? t.title : 'Vorlesung nacharbeiten' } });
     }
     const nEx = Math.max(0, (s.exercisesPerWeek ?? 1) - have('exercise'));
@@ -167,7 +187,7 @@ function generateWeek(mon, from) {
       for (let i = 0; i < n; i++) {
         const t = pool[i] || null;
         if (t) busyTopics.add(t.id);
-        demand.push({ prio: 1, dl, minutes: 60, spread: true, latest,
+        demand.push({ prio: 1, dl, minutes: t && t.rating === 'hard' ? 90 : 60, spread: true, latest,
           block: { kind: 'exam', subjectId: s.id, topicId: t ? t.id : null, title: t ? `Prüfung üben: ${t.title}` : `Prüfungsvorbereitung (${fmtDate(exam, { day: 'numeric', month: 'numeric' })})` } });
       }
     }
@@ -179,7 +199,7 @@ function generateWeek(mon, from) {
     .sort((a, b) => (rank[a.rating] ?? 1) - (rank[b.rating] ?? 1) || a.nextReview.localeCompare(b.nextReview))
     .slice(0, 12)
     .forEach((t) => {
-      demand.push({ prio: 4, minutes: t.rating === 'hard' ? 45 : 30, spread: true, earliest: t.nextReview,
+      demand.push({ prio: 4, minutes: reviewMinutes(t), spread: true, earliest: t.nextReview,
         block: { kind: 'review', subjectId: t.subjectId, topicId: t.id, title: t.title } });
     });
 
@@ -582,11 +602,13 @@ function renderSubjects() {
       <h3><span class="sw" style="background:${esc(s.color)};width:12px;height:12px"></span>${esc(s.name)}<span style="flex:1"></span><button class="btn sm" data-action="editSubject" data-id="${s.id}">Bearbeiten</button></h3>
       <div class="small muted">${s.examDate ? `Klausur ${fmtDate(s.examDate, { day: 'numeric', month: 'long' })}${d >= 0 ? ` · in ${d} Tagen` : ' · vorbei'}` : 'Kein Prüfungstermin'}${s.lectureDay ? ` · Vorlesung ${WD[s.lectureDay % 7]}` : ''}</div>
       <div class="small muted" style="margin:4px 0 10px">${tps.length ? `${cov} von ${tps.length} Themen bearbeitet` : 'Noch keine Themen'}</div>
-      ${tps.slice(0, 50).map((t) => `<div class="topic ${t.covered ? 'cov' : ''}">
+      ${tps.slice(0, 60).map((t) => `<div class="topic ${t.covered ? 'cov' : ''}" data-action="editTopic" data-id="${t.id}" style="cursor:pointer" title="Tippen zum Bearbeiten">
         <span class="tt">${t.lecture ? `<span class="muted small">${t.lecture}.</span> ` : ''}${esc(t.title)}</span>
+        <span class="small ${t.minutes ? '' : 'muted'}" title="${t.minutes ? 'Eigene Zeit' : 'Standardzeit des Fachs'}">${fmtMin(lectureMinutes(t, s))}</span>
         ${t.rating ? `<span class="rating ${t.rating}">${RATING[t.rating]}</span>` : ''}
         ${t.nextReview ? `<span class="small muted" title="Nächste Wiederholung">↻ ${fmtDate(t.nextReview, { day: 'numeric', month: 'numeric' })}</span>` : ''}
       </div>`).join('')}
+      ${tps.length ? '<div class="hint">Tippe auf ein Thema, um seine Zeit oder Schwierigkeit zu ändern.</div>' : ''}
       <div class="row" style="margin-top:10px"><button class="btn sm" data-action="uploadTopics" data-id="${s.id}">✨ Unterlagen → Themen (KI)</button><button class="btn sm" data-action="addTopic" data-id="${s.id}">+ Thema</button></div>
     </div>`;
   }).join('') : `<div class="card empty" style="grid-column:1/-1">Noch keine Fächer.<br><br><button class="btn primary" data-action="newSubject">+ Fach anlegen</button></div>`;
@@ -798,6 +820,44 @@ function saveSubject(id) {
   toast(id ? 'Gespeichert – Plan aktualisiert.' : 'Fach angelegt – dein Wochenplan wurde erstellt.');
 }
 
+// Thema anlegen / bearbeiten
+function openTopicDialog(id, sid) {
+  const t = id ? topicById(id) : { subjectId: sid };
+  const s = subjectById(t.subjectId);
+  const seg = ['', 'easy', 'medium', 'hard'].map((r) => `<button type="button" data-r="${r}" class="${(t.rating || '') === r ? 'on' : ''}" ${r ? '' : 'style="font-weight:500"'}>${r ? RATING[r] : 'offen'}</button>`).join('');
+  openModal(`<h2>${id ? 'Thema bearbeiten' : 'Neues Thema'}</h2><p class="hint">${esc(s.name)}</p>
+    <div class="row"><input class="field" id="tTitle" placeholder="z. B. Rekursion" value="${esc(t.title || '')}"><input class="field" type="number" min="1" id="tLec" placeholder="Nr." value="${t.lecture || ''}" style="max-width:80px" title="Nummer der Vorlesung"></div>
+    <h4>Zeit</h4>
+    <div class="row"><label class="small muted" style="width:170px">Nacharbeiten</label><input class="field" type="number" min="10" step="5" id="tMin" placeholder="${s.lectureMin || 90}" value="${t.minutes || ''}" style="max-width:100px"><span class="small muted">min</span></div>
+    <div class="row"><label class="small muted" style="width:170px">Wiederholen</label><input class="field" type="number" min="10" step="5" id="tRev" placeholder="auto" value="${t.reviewMin || ''}" style="max-width:100px"><span class="small muted">min</span></div>
+    <p class="hint">Leer lassen = automatisch. Nacharbeiten nutzt dann die Standardzeit des Fachs (${fmtMin(s.lectureMin || 90)}). Wiederholen richtet sich nach der Schwierigkeit: schwer ≈ die Hälfte der Nacharbeitszeit (mind. 45 min), mittel ≈ ein Drittel, leicht ≈ ein Viertel.</p>
+    <h4>Schwierigkeit</h4>
+    <div class="row"><span class="seg" id="tSeg">${seg}</span></div>
+    ${t.nextReview ? `<p class="hint">Nächste Wiederholung: ${fmtDate(t.nextReview, { weekday: 'long', day: 'numeric', month: 'long' })}</p>` : ''}
+    <label class="check"><input type="checkbox" id="tCov" ${t.covered ? 'checked' : ''}> Schon nachgearbeitet</label>
+    <div class="dlg-foot">${id ? `<button class="btn danger" data-action="delTopic" data-id="${id}" style="margin-right:auto">Löschen</button>` : ''}<button class="btn" data-action="closeModal">Abbrechen</button><button class="btn primary" data-action="saveTopic" data-id="${id || ''}" data-sid="${t.subjectId}">Speichern</button></div>`);
+  $('#tSeg').addEventListener('click', (e) => { const b = e.target.closest('[data-r]'); if (b) $('#tSeg').querySelectorAll('button').forEach((x) => x.classList.toggle('on', x === b)); });
+  setTimeout(() => $('#tTitle').focus(), 50);
+}
+function saveTopic(id, sid) {
+  const title = $('#tTitle').value.trim(); if (!title) { toast('Bitte einen Titel eingeben.'); return; }
+  let t = id ? topicById(id) : null;
+  if (!t) { t = { id: uid(), subjectId: sid, order: topicsOf(sid).reduce((m, x) => Math.max(m, x.order || 0), 0) + 1 }; state.topics.push(t); }
+  const rating = ($('#tSeg .on') || {}).dataset?.r || null;
+  const covered = $('#tCov').checked;
+  const ratingChanged = rating && rating !== t.rating;
+  Object.assign(t, { title, lecture: Number($('#tLec').value) || null, minutes: Number($('#tMin').value) || null, reviewMin: Number($('#tRev').value) || null, covered });
+  if (ratingChanged) rateTopic(t, rating, todayK());
+  else if (!rating) { t.rating = null; }
+  if (covered && !t.nextReview) { t.nextReview = addDays(todayK(), 7); t.interval = t.interval || 7; }
+  if (!covered && !rating) { t.nextReview = null; t.interval = 0; }
+  touch(t);
+  syncTopicBlocks(t);
+  if (ratingChanged && state.weeks[mondayK(todayK())]) generateWeek(mondayK(todayK()));
+  closeModal(); commit();
+  toast(ratingChanged ? `Gespeichert – nächste Wiederholung ${fmtDate(t.nextReview)}` : 'Gespeichert.');
+}
+
 // Unterlagen → Themen mit KI
 function openUpload(sid) {
   const s = subjectById(sid);
@@ -1003,10 +1063,17 @@ document.addEventListener('click', async (e) => {
       }
       break;
     }
-    case 'addTopic': {
-      const title = prompt('Neues Thema:'); if (!title || !title.trim()) break;
-      const order = topicsOf(id).reduce((m, t) => Math.max(m, t.order || 0), 0) + 1;
-      state.topics.push({ id: uid(), subjectId: id, title: title.trim(), order, covered: false, updatedAt: now() }); commit(); break;
+    case 'addTopic': openTopicDialog(null, id); break;
+    case 'editTopic': openTopicDialog(id); break;
+    case 'saveTopic': saveTopic(id, el.dataset.sid); break;
+    case 'delTopic': {
+      const t = topicById(id);
+      if (t && confirm(`Thema „${t.title}“ löschen?`)) {
+        touch(Object.assign(t, { deleted: true }));
+        state.blocks.forEach((b) => { if (alive(b) && !b.done && b.topicId === id) touch(Object.assign(b, { deleted: true })); });
+        closeModal(); commit();
+      }
+      break;
     }
     case 'uploadTopics': openUpload(id); break;
     case 'runUpload': runUpload(id); break;
