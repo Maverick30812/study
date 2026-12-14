@@ -1,6 +1,6 @@
 // Service Worker: macht die App offline-fähig.
 // Bei Änderungen an der App die Versionsnummer erhöhen.
-const CACHE = 'study-v2';
+const CACHE = 'study-v3';
 const ASSETS = [
   './',
   './index.html',
